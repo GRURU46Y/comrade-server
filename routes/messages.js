@@ -16,7 +16,7 @@ router.get('/:conversationId', async (req, res) => {
          path: 'senderId',
          select: 'name avatarUrl',
       })
-      // --- ADDED: Populate the message being replied to ---
+      // Populate the message being replied to
       .populate({
           path: 'repliedToMessageId',
           select: 'text senderId', // Get original text and sender ID
@@ -25,7 +25,9 @@ router.get('/:conversationId', async (req, res) => {
               select: 'name' // Just need the name for the reply quote
           }
       })
-      // ----------------------------------------------------
+      // --- THIS IS THE NEW LINE ---
+      .populate('reactions.userId', 'name') // Populate the user who reacted
+      // ----------------------------
       .sort({ createdAt: -1 })
       .limit(50);
 

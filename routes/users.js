@@ -2,23 +2,21 @@
 const express = require('express');
 const router = express.Router();
 const User = require('../models/User'); // Ensure User model is imported
+const Message = require('../models/Message'); // --- NEW: Import Message model ---
+const mongoose = require('mongoose'); // --- NEW: Import Mongoose ---
 
 // --- Find users already registered based on phone numbers ---
-// (This route remains unchanged)
 router.post('/find', async (req, res) => {
   try {
     const { phoneNumbers } = req.body;
-    // Basic validation
     if (!phoneNumbers || !Array.isArray(phoneNumbers)) {
       return res.status(400).json({ error: "Invalid input: phoneNumbers array is required." });
     }
-    // Sanitize phone numbers (remove non-digits, handle potential '+' if needed)
     const sanitizedNumbers = phoneNumbers.map(num => num.replace(/\D/g, ''));
 
-    // Find users whose phone number is in the provided list
     const users = await User.find({
       phoneNumber: { $in: sanitizedNumbers }
-    }).select('name phoneNumber avatarUrl'); // Select fields to return
+    }).select('name phoneNumber avatarUrl');
 
     res.status(200).json(users);
   } catch (err) {
@@ -28,9 +26,7 @@ router.post('/find', async (req, res) => {
 });
 
 // --- Update user profile ---
-// (This route remains unchanged)
 router.put('/:userId', async (req, res) => {
-    // ... (existing update logic) ...
      try {
          const { userId } = req.params;
          const { name, status, avatarUrl } = req.body;
@@ -42,8 +38,8 @@ router.put('/:userId', async (req, res) => {
          const updatedUser = await User.findByIdAndUpdate(
              userId,
              { $set: updatedFields },
-             { new: true, runValidators: true } // Return the updated document and run schema validators
-         ).select('-password'); // Exclude password from the returned object
+             { new: true, runValidators: true }
+         ).select('-password');
 
          if (!updatedUser) {
              return res.status(404).json({ error: 'User not found' });
@@ -55,12 +51,11 @@ router.put('/:userId', async (req, res) => {
      }
 });
 
-// --- NEW: Search for users by name or phone number ---
+// --- Search for users by name or phone number ---
 router.get('/search', async (req, res) => {
-    const { query, currentUserId } = req.query; // Get search query and current user's ID from query parameters
+    const { query, currentUserId } = req.query;
 
-    // Basic validation
-    if (!query || query.trim().length < 2) { // Require at least 2 characters to search
+    if (!query || query.trim().length < 2) {
         return res.status(400).json({ error: "Search query must be at least 2 characters long." });
     }
     if (!currentUserId) {
@@ -69,19 +64,17 @@ router.get('/search', async (req, res) => {
 
     try {
         const trimmedQuery = query.trim();
-        // Create a regex for case-insensitive partial matching
         const searchRegex = new RegExp(trimmedQuery, 'i');
 
-        // Search in 'name' OR 'phoneNumber' fields
         const users = await User.find({
-            _id: { $ne: currentUserId }, // Exclude the current user from results
+            _id: { $ne: currentUserId },
             $or: [
                 { name: searchRegex },
-                { phoneNumber: searchRegex } // Search phone number as well
+                { phoneNumber: searchRegex }
             ]
         })
-        .select('name phoneNumber avatarUrl') // Select fields to return
-        .limit(20); // Limit results for performance
+        .select('name phoneNumber avatarUrl')
+        .limit(20);
 
         console.log(`[User Search] Query: "${trimmedQuery}", Found: ${users.length} users.`);
         res.status(200).json(users);
@@ -91,6 +84,53 @@ router.get('/search', async (req, res) => {
         res.status(500).json({ error: "Failed to search users", details: err.message });
     }
 });
-// --- END NEW ROUTE ---
+
+// --- Save Push Notification Token ---
+router.post('/save-push-token', async (req, res) => {
+    const { userId, token } = req.body;
+    
+    if (!userId || !token) {
+        return res.status(400).json({ error: "User ID and token are required." });
+    }
+    
+    try {
+        await User.findByIdAndUpdate(userId, { $set: { pushToken: token } });
+        console.log(`[Push Token] Saved token for user ${userId}`);
+        res.status(200).json({ message: "Token saved successfully." });
+    } catch (err) {
+        console.error("[Push Token] Error saving token:", err);
+        res.status(500).json({ error: "Failed to save push token." });
+    }
+});
+
+// --- NEW: Lightweight route to get all contact IDs for the map ---
+router.get('/my-contact-ids/:userId', async (req, res) => {
+  const { userId } = req.params;
+  if (!mongoose.Types.ObjectId.isValid(userId)) {
+    return res.status(400).json({ error: "Invalid user ID format." });
+  }
+
+  try {
+    // 1. Find all unique direct message conversation IDs for the user
+    const conversationIds = await Message.distinct('conversationId', {
+      isGroupChat: false,
+      conversationId: { $regex: userId }
+    });
+    
+    // 2. Map these IDs to the *other* user's ID
+    const contactIds = conversationIds.map(convoId => {
+      const ids = convoId.split('_');
+      return ids.find(id => id !== userId);
+    }).filter(Boolean); // Filter out any nulls/undefined
+
+    console.log(`[Map Contacts] Found ${contactIds.length} contacts for user ${userId}`);
+    res.status(200).json(contactIds);
+
+  } catch (err) {
+    console.error(`[Map Contacts] Error fetching contact IDs for ${userId}:`, err);
+    res.status(500).json({ error: "Failed to fetch contact IDs", details: err.message });
+  }
+});
+// --- END NEW ---
 
 module.exports = router;

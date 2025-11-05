@@ -1,6 +1,18 @@
 // comrade-server/models/Message.js
 const mongoose = require('mongoose');
 
+const reactionSchema = new mongoose.Schema({
+  emoji: {
+    type: String,
+    required: true,
+  },
+  userId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true,
+  }
+});
+
 const messageSchema = new mongoose.Schema({
   conversationId: {
     type: String,
@@ -23,13 +35,18 @@ const messageSchema = new mongoose.Schema({
     type: Boolean,
     default: false,
   },
-  // --- NEW FIELD for Replies ---
   repliedToMessageId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Message', // References itself (the Message model)
-    default: null, // Default is null (not a reply)
-  }
-  // ---------------------------
+    default: null,
+  },
+  isEdited: {
+    type: Boolean,
+    default: false,
+  },
+  // --- NEW FIELD ---
+  reactions: [reactionSchema] // Array of reaction objects
+  // -----------------
 }, { timestamps: true });
 
 const Message = mongoose.model('Message', messageSchema);

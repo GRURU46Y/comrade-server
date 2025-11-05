@@ -7,8 +7,12 @@ const UserSchema = new mongoose.Schema({
   password: { type: String, required: true },
   avatarUrl: { type: String, default: '' },
   status: { type: String, default: 'Hey there! I am using Comrade.' },
-  // This will store the user's public key, which is safe to share
   publicKey: { type: String, default: '' },
+  
+  // --- NEW FIELD ---
+  pushToken: { type: String, default: '' } // Stores the Expo Push Token
+  // -----------------
+
 }, { timestamps: true });
 
 module.exports = mongoose.model('User', UserSchema);

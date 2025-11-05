@@ -83,5 +83,40 @@ router.post('/:groupId/leave', async (req, res) => {
     res.status(500).json({ error: "Failed to leave group" });
   }
 });
+// ... (inside comrade-server/routes/groups.js)
+
+// --- NEW: Update Group Details (Name/Avatar) ---
+router.put('/:groupId', async (req, res) => {
+    const { groupId } = req.params;
+    const { name, avatarUrl, requestedByUserId } = req.body;
+
+    try {
+        const group = await Group.findById(groupId);
+        if (!group) {
+            return res.status(404).json({ error: "Group not found." });
+        }
+
+        // --- Security Check: Only the creator can edit ---
+        if (group.createdBy.toString() !== requestedByUserId) {
+            return res.status(403).json({ error: "Only the group admin can edit this group." });
+        }
+
+        // Update fields if they were provided
+        if (name) group.name = name;
+        if (avatarUrl) group.avatarUrl = avatarUrl;
+        
+        const updatedGroup = await group.save();
+        
+        // TODO: Send a socket event to all group members to inform them of the update
+        // io.to(groupId).emit('group-updated', { groupId, newName: updatedGroup.name, newAvatar: updatedGroup.avatarUrl });
+
+        res.status(200).json(updatedGroup);
+
+    } catch (err) {
+        console.error("Error updating group:", err);
+        res.status(500).json({ error: "Failed to update group details", details: err.message });
+    }
+});
+// --- END NEW ---
 
 module.exports = router;
