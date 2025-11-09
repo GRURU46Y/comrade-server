@@ -10,8 +10,15 @@ const UserSchema = new mongoose.Schema({
   publicKey: { type: String, default: '' },
   
   // --- NEW FIELD ---
-  pushToken: { type: String, default: '' } // Stores the Expo Push Token
-  // -----------------
+  pushToken: { type: String, default: '' }, // Stores the Expo Push Token
+  
+  // --- ADD THIS FIELD ---
+  // This array will store the ObjectIds of other users who are contacts
+  contacts: [{
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User'
+  }]
+  // ----------------------
 
 }, { timestamps: true });
 

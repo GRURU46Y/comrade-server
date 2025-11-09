@@ -2,8 +2,12 @@
 const express = require('express');
 const router = express.Router();
 const User = require('../models/User'); // Ensure User model is imported
-const Message = require('../models/Message'); // --- NEW: Import Message model ---
-const mongoose = require('mongoose'); // --- NEW: Import Mongoose ---
+const Message = require('../models/Message'); // Import Message model
+const mongoose = require('mongoose'); // Import Mongoose
+
+// ---
+// SECTION 1: SPECIFIC ROUTES (must come first)
+// ---
 
 // --- Find users already registered based on phone numbers ---
 router.post('/find', async (req, res) => {
@@ -23,32 +27,6 @@ router.post('/find', async (req, res) => {
     console.error("Error in /users/find:", err);
     res.status(500).json({ error: "Failed to find users", details: err.message });
   }
-});
-
-// --- Update user profile ---
-router.put('/:userId', async (req, res) => {
-     try {
-         const { userId } = req.params;
-         const { name, status, avatarUrl } = req.body;
-         const updatedFields = {};
-         if (name !== undefined) updatedFields.name = name;
-         if (status !== undefined) updatedFields.status = status;
-         if (avatarUrl !== undefined) updatedFields.avatarUrl = avatarUrl;
-
-         const updatedUser = await User.findByIdAndUpdate(
-             userId,
-             { $set: updatedFields },
-             { new: true, runValidators: true }
-         ).select('-password');
-
-         if (!updatedUser) {
-             return res.status(404).json({ error: 'User not found' });
-         }
-         res.status(200).json(updatedUser);
-     } catch (err) {
-         console.error("Error updating user:", err);
-         res.status(500).json({ error: 'Failed to update user profile', details: err.message });
-     }
 });
 
 // --- Search for users by name or phone number ---
@@ -89,7 +67,8 @@ router.get('/search', async (req, res) => {
 router.post('/save-push-token', async (req, res) => {
     const { userId, token } = req.body;
     
-    if (!userId || !token) {
+    // Allow token to be an empty string to clear it
+    if (!userId || token === undefined) {
         return res.status(400).json({ error: "User ID and token are required." });
     }
     
@@ -103,7 +82,80 @@ router.post('/save-push-token', async (req, res) => {
     }
 });
 
-// --- NEW: Lightweight route to get all contact IDs for the map ---
+// --- Add contact via QR Code Scan ---
+// This MUST come before any dynamic /:userId routes
+router.post('/add-contact', async (req, res) => {
+    const { userId, contactId } = req.body;
+
+    if (!userId || !contactId) {
+        return res.status(400).json({ error: 'Missing userId or contactId' });
+    }
+
+    if (userId === contactId) {
+        return res.status(400).json({ error: "You can't add yourself" });
+    }
+
+    try {
+        // Find both users
+        const currentUser = await User.findById(userId);
+        const contactUser = await User.findById(contactId);
+
+        if (!currentUser || !contactUser) {
+            return res.status(404).json({ error: 'One or both users not found' });
+        }
+        
+        // This logic assumes your User model has a 'contacts' array
+        // If not, you should add: contacts: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }] to your User.js model
+        if (currentUser.contacts && currentUser.contacts.includes(contactId)) {
+            console.log(`[add-contact] Users ${userId} and ${contactId} are already contacts.`);
+            return res.status(200).json({
+                _id: contactUser._id,
+                name: contactUser.name,
+                avatarUrl: contactUser.avatarUrl,
+                message: 'Already contacts'
+            });
+        }
+        
+        // Add each user to the other's contact list
+        await User.findByIdAndUpdate(userId, { 
+            $addToSet: { contacts: contactId } 
+        });
+        await User.findByIdAndUpdate(contactId, { 
+            $addToSet: { contacts: userId } 
+        });
+
+        // Create a system message to establish the chat link
+        const conversationId = [userId, contactId].sort().join('_');
+        const systemMessage = new Message({
+            conversationId,
+            senderId: null, 
+            text: 'You are now connected.',
+            isGroupChat: false,
+            isSystemMessage: true 
+        });
+        await systemMessage.save();
+
+        console.log(`[add-contact] Successfully connected ${userId} and ${contactId}.`);
+        
+        res.status(201).json({
+            _id: contactUser._id,
+            name: contactUser.name,
+            avatarUrl: contactUser.avatarUrl
+        });
+
+    } catch (error) {
+        console.error("Error in /add-contact:", error);
+        res.status(500).json({ error: 'Server error while adding contact' });
+    }
+});
+
+
+// ---
+// SECTION 2: DYNAMIC ROUTES (must come last)
+// ---
+
+// --- Get all contact IDs for the map ---
+// This route is dynamic, so it comes after specific routes
 router.get('/my-contact-ids/:userId', async (req, res) => {
   const { userId } = req.params;
   if (!mongoose.Types.ObjectId.isValid(userId)) {
@@ -111,18 +163,14 @@ router.get('/my-contact-ids/:userId', async (req, res) => {
   }
 
   try {
-    // 1. Find all unique direct message conversation IDs for the user
-    const conversationIds = await Message.distinct('conversationId', {
-      isGroupChat: false,
-      conversationId: { $regex: userId }
-    });
+    // This logic must match server.js
+    // It now reads from the 'contacts' array, which /add-contact updates
+    const user = await User.findById(userId).select('contacts').lean();
+    if (!user) {
+        return res.status(404).json({ error: 'User not found' });
+    }
     
-    // 2. Map these IDs to the *other* user's ID
-    const contactIds = conversationIds.map(convoId => {
-      const ids = convoId.split('_');
-      return ids.find(id => id !== userId);
-    }).filter(Boolean); // Filter out any nulls/undefined
-
+    const contactIds = user.contacts || [];
     console.log(`[Map Contacts] Found ${contactIds.length} contacts for user ${userId}`);
     res.status(200).json(contactIds);
 
@@ -131,6 +179,32 @@ router.get('/my-contact-ids/:userId', async (req, res) => {
     res.status(500).json({ error: "Failed to fetch contact IDs", details: err.message });
   }
 });
-// --- END NEW ---
+
+// --- Update user profile ---
+// This is the most "greedy" route, so it must be last
+router.put('/:userId', async (req, res) => {
+     try {
+         const { userId } = req.params;
+         const { name, status, avatarUrl } = req.body;
+         const updatedFields = {};
+         if (name !== undefined) updatedFields.name = name;
+         if (status !== undefined) updatedFields.status = status;
+         if (avatarUrl !== undefined) updatedFields.avatarUrl = avatarUrl;
+
+         const updatedUser = await User.findByIdAndUpdate(
+             userId,
+             { $set: updatedFields },
+             { new: true, runValidators: true }
+         ).select('-password');
+
+         if (!updatedUser) {
+             return res.status(404).json({ error: 'User not found' });
+         }
+         res.status(200).json(updatedUser);
+     } catch (err) {
+         console.error("Error updating user:", err);
+         res.status(500).json({ error: 'Failed to update user profile', details: err.message });
+     }
+});
 
 module.exports = router;
