@@ -20,12 +20,29 @@ const messageSchema = new mongoose.Schema({
   },
   senderId: {
     type: mongoose.Schema.Types.ObjectId,
-    ref: 'User', // References the User model
+    ref: 'User',
     required: true,
   },
-  text: {
+  text: { // For 'text', this is the message. For media/files, this is the URL.
     type: String,
     required: true,
+  },
+  
+  // --- THIS IS THE FIX ---
+  messageType: {
+    type: String,
+    default: 'text',
+    enum: ['text', 'image', 'video', 'audio', 'file', 'system', 'e2e'], // <-- 'e2e' IS ADDED
+  },
+  // --- END FIX ---
+
+  fileName: {
+    type: String,
+    default: null,
+  },
+  fileSize: {
+    type: Number, // Stored in bytes
+    default: null,
   },
   isRead: {
     type: Boolean,
@@ -37,17 +54,27 @@ const messageSchema = new mongoose.Schema({
   },
   repliedToMessageId: {
     type: mongoose.Schema.Types.ObjectId,
-    ref: 'Message', // References itself (the Message model)
+    ref: 'Message',
     default: null,
   },
   isEdited: {
     type: Boolean,
     default: false,
   },
-  // --- NEW FIELD ---
-  reactions: [reactionSchema] // Array of reaction objects
-  // -----------------
+  reactions: [reactionSchema],
+  
+  isSystemMessage: {
+    type: Boolean,
+    default: false,
+  }
 }, { timestamps: true });
+
+messageSchema.pre('save', function(next) {
+  if (this.isSystemMessage && this.messageType !== 'system') {
+    this.messageType = 'system';
+  }
+  next();
+});
 
 const Message = mongoose.model('Message', messageSchema);
 module.exports = Message;

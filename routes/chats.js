@@ -1,4 +1,3 @@
-// comrade-server/routes/chats.js
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
@@ -15,132 +14,133 @@ router.get('/my-chats/:userId', async (req, res) => {
     }
     const userObjectId = new mongoose.Types.ObjectId(userId);
 
-    console.log(`[Chat Route] Fetching chats for user: ${userId}`);
-
     try {
         // 1. Fetch Groups the user is a member of
-        console.log(`[Chat Route] Fetching groups...`);
         const groups = await Group.find({ members: userObjectId })
             .select('name avatarUrl members lastMessage lastMessageTime createdAt')
-            .sort({ lastMessageTime: -1 });
-        console.log(`[Chat Route] Found ${groups.length} groups.`);
+            .sort({ lastMessageTime: -1 })
+            .lean();
 
-        // 2. Fetch Direct Chat Conversations
-        console.log(`[Chat Route] Aggregating direct messages...`);
+        // Add isGroupChat flag to groups
+        const formattedGroups = groups.map(g => ({
+            ...g,
+            isGroupChat: true,
+            conversationId: g._id.toString() // Use Group ID as conversation ID
+        }));
+
+        // 2. Fetch Direct Messages (1-on-1)
+        // We use aggregation to find the last message of every conversation
         const directMessages = await Message.aggregate([
             {
                 $match: {
                     isGroupChat: false,
-                    conversationId: { $regex: userId }
+                    conversationId: { $regex: userId } // Matches any convo containing the User ID
                 }
             },
             { $sort: { createdAt: -1 } },
             {
                 $group: {
                     _id: "$conversationId",
-                    lastMessageDoc: { $first: "$$ROOT" }
+                    lastMessage: { $first: "$text" },
+                    lastMessageTime: { $first: "$createdAt" },
+                    messageType: { $first: "$messageType" },
+                    senderId: { $first: "$senderId" },
+                    isRead: { $first: "$isRead" }
                 }
-            },
-            { $replaceRoot: { newRoot: "$lastMessageDoc" } },
-            { $sort: { createdAt: -1 } },
+            }
         ]);
-        console.log(`[Chat Route] Found ${directMessages.length} latest direct messages.`);
 
-        // 3. Process Direct Messages to get Partner Info
-        console.log(`[Chat Route] Processing direct chat summaries...`);
-        const partnerIdsToFetch = new Set();
-        directMessages.forEach(msg => {
-            const participantIds = msg.conversationId.split('_');
-            const partnerId = participantIds.find(id => id !== userId);
-            if (partnerId && mongoose.Types.ObjectId.isValid(partnerId)) {
-                partnerIdsToFetch.add(partnerId);
-            }
-        });
+        // 3. Populate Partner Details for Direct Messages
+        const formattedDirectChats = await Promise.all(directMessages.map(async (chat) => {
+            const ids = chat._id.split('_');
+            const partnerId = ids.find(id => id !== userId);
+            
+            if (!partnerId) return null;
 
-        const partners = await User.find({
-            _id: { $in: Array.from(partnerIdsToFetch).map(id => new mongoose.Types.ObjectId(id)) }
-        }).select('name avatarUrl phoneNumber');
+            const partner = await User.findById(partnerId).select('name avatarUrl status');
+            if (!partner) return null;
 
-        const partnerMap = new Map(partners.map(p => [p._id.toString(), p]));
+            return {
+                _id: chat._id, // conversationId
+                name: partner.name,
+                avatarUrl: partner.avatarUrl,
+                partner: partner,
+                lastMessage: chat.lastMessage,
+                lastMessageTime: chat.lastMessageTime,
+                isGroupChat: false,
+                isDirectChat: true
+            };
+        }));
 
-        const directChatSummaries = [];
-        for (const msg of directMessages) {
-            const participantIds = msg.conversationId.split('_');
-            const partnerId = participantIds.find(id => id !== userId);
-            const partner = partnerMap.get(partnerId);
+        // Filter out nulls (deleted users)
+        const validDirectChats = formattedDirectChats.filter(Boolean);
 
-            if (partner) {
-                directChatSummaries.push({
-                    _id: msg.conversationId,
-                    isDirectChat: true,
-                    partner: partner.toObject(),
-                    name: partner.name,
-                    avatarUrl: partner.avatarUrl,
-                    lastMessage: msg.text,
-                    lastMessageTime: msg.createdAt,
-                    createdAt: msg.createdAt
-                });
-            } else {
-                 console.warn(`[Chat Route] Partner details not found for ID: ${partnerId} in conversation ${msg.conversationId}`);
-            }
-        }
-        console.log(`[Chat Route] Processed ${directChatSummaries.length} direct chat summaries.`);
+        // 4. Combine Both Lists
+        let allChats = [...formattedGroups, ...validDirectChats];
 
-        // 4. Combine Groups and Direct Chats
-        let allChats = [
-            ...groups.map(g => ({ ...g.toObject(), isGroupChat: true, isDirectChat: false, lastMessageTime: g.lastMessageTime || g.createdAt })),
-            ...directChatSummaries.map(d => ({ ...d, isGroupChat: false, lastMessageTime: d.lastMessageTime || d.createdAt }))
-        ];
-
-        // --- 5. NEW: Get Unread Counts for ALL chats ---
-        const allConvoIds = allChats.map(c => c._id.toString());
-        console.log(`[Chat Route] Fetching unread counts for ${allConvoIds.length} conversations...`);
-
+        // 5. Calculate Unread Counts (Efficiently)
+        const conversationIds = allChats.map(c => c.isGroupChat ? c._id.toString() : c._id);
+        
         const unreadCounts = await Message.aggregate([
-            { 
-              $match: { 
-                  conversationId: { $in: allConvoIds }, // Match all chats for this user
-                  senderId: { $ne: userObjectId },      // Sent by *someone else*
-                  isRead: false                         // And is unread
-              } 
+            {
+              $match: {
+                  conversationId: { $in: conversationIds },
+                  senderId: { $ne: userObjectId }, // Messages NOT sent by me
+                  isRead: false
+              }
             },
-            { 
-              $group: { 
-                  _id: "$conversationId",               // Group by chat
-                  count: { $sum: 1 }                    // Count the unread messages
-              } 
+            {
+              $group: {
+                  _id: "$conversationId",
+                  count: { $sum: 1 }
+              }
             }
         ]);
 
-        // Create a Map for fast lookup
+        // Map unread counts to chat objects
         const unreadMap = new Map(unreadCounts.map(item => [item._id, item.count]));
-        console.log(`[Chat Route] Found unread messages in ${unreadMap.size} chats.`);
-
-        // Attach the unread count to each chat object
+        
         allChats = allChats.map(chat => ({
             ...chat,
-            unreadCount: unreadMap.get(chat._id.toString()) || 0 // Default to 0
+            unreadCount: unreadMap.get(chat._id.toString()) || 0
         }));
-        // --- END NEW ---
 
-        // 6. Sort Combined List
+        // 6. Final Sort by Time (Newest First)
         allChats.sort((a, b) => {
              const timeA = new Date(a.lastMessageTime || 0).getTime();
              const timeB = new Date(b.lastMessageTime || 0).getTime();
-             if (timeB !== timeA) {
-                 return timeB - timeA;
-             }
-             const createA = new Date(a.createdAt || 0).getTime();
-             const createB = new Date(b.createdAt || 0).getTime();
-             return createB - createA;
+             return timeB - timeA;
         });
 
-        console.log(`[Chat Route] Returning ${allChats.length} combined chats with unread counts.`);
         res.status(200).json(allChats);
 
     } catch (err) {
-        console.error(`[Chat Route] ❌ Error fetching chats for ${userId}:`, err);
-        res.status(500).json({ error: "Failed to fetch chats", details: err.message });
+        console.error(`[Chat Route] Error:`, err);
+        res.status(500).json({ error: "Failed to load chats" });
+    }
+});
+
+// --- NEW: Delete a Conversation ---
+router.delete('/:conversationId', async (req, res) => {
+    const { conversationId } = req.params;
+    try {
+        console.log(`[Chats] Deleting conversation: ${conversationId}`);
+        
+        // 1. Delete all messages in this conversation
+        await Message.deleteMany({ conversationId });
+        
+        // 2. If it is a group chat, we optionally leave the group object alone 
+        // (so the user just clears their history) or we could remove them.
+        // For this implementation, we primarily clear the message history.
+        
+        // If you want to fully remove a Group when "Deleting Chat",
+        // you would check if it's a group ID and call Group.findByIdAndDelete.
+        // But typically, deleting a chat just clears the local history/messages.
+
+        res.status(200).json({ message: "Conversation deleted." });
+    } catch (err) {
+        console.error("Error deleting conversation:", err);
+        res.status(500).json({ error: "Failed to delete conversation." });
     }
 });
 

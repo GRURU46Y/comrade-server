@@ -1,21 +1,26 @@
-// comrade-server/routes/users.js
 const express = require('express');
 const router = express.Router();
-const User = require('../models/User'); // Ensure User model is imported
-const Message = require('../models/Message'); // Import Message model
-const mongoose = require('mongoose'); // Import Mongoose
+const mongoose = require('mongoose');
 
-// ---
-// SECTION 1: SPECIFIC ROUTES (must come first)
-// ---
+// --- Import All Models ---
+const User = require('../models/User');
+const Message = require('../models/Message');
+const Key = require('../models/Key');
+const Group = require('../models/Group');
+const GeoNote = require('../models/GeoNote');
+const GeoDrop = require('../models/GeoDrop');
+const SafeCircle = require('../models/SafeCircle');
+const GhostSession = require('../models/GhostSession');
+const Report = require('../models/Report'); // New Report model
 
-// --- Find users already registered based on phone numbers ---
+// --- 1. Find users by phone numbers (Contact Sync) ---
 router.post('/find', async (req, res) => {
   try {
     const { phoneNumbers } = req.body;
     if (!phoneNumbers || !Array.isArray(phoneNumbers)) {
       return res.status(400).json({ error: "Invalid input: phoneNumbers array is required." });
     }
+    // Strip non-numeric characters
     const sanitizedNumbers = phoneNumbers.map(num => num.replace(/\D/g, ''));
 
     const users = await User.find({
@@ -29,167 +34,147 @@ router.post('/find', async (req, res) => {
   }
 });
 
-// --- Search for users by name or phone number ---
+// --- 2. Search users by name or phone ---
 router.get('/search', async (req, res) => {
     const { query, currentUserId } = req.query;
 
     if (!query || query.trim().length < 2) {
-        return res.status(400).json({ error: "Search query must be at least 2 characters long." });
-    }
-    if (!currentUserId) {
-         return res.status(400).json({ error: "Current user ID is required for search." });
+        return res.status(400).json({ error: "Search query must be at least 2 characters." });
     }
 
     try {
-        const trimmedQuery = query.trim();
-        const searchRegex = new RegExp(trimmedQuery, 'i');
-
+        const regex = new RegExp(query, 'i'); // Case-insensitive
         const users = await User.find({
-            _id: { $ne: currentUserId },
-            $or: [
-                { name: searchRegex },
-                { phoneNumber: searchRegex }
+            $and: [
+                { _id: { $ne: currentUserId } }, // Exclude self
+                {
+                    $or: [
+                        { name: regex },
+                        { phoneNumber: regex }
+                    ]
+                }
             ]
-        })
-        .select('name phoneNumber avatarUrl')
-        .limit(20);
+        }).select('name phoneNumber avatarUrl');
 
-        console.log(`[User Search] Query: "${trimmedQuery}", Found: ${users.length} users.`);
         res.status(200).json(users);
-
     } catch (err) {
-        console.error("Error in /users/search:", err);
-        res.status(500).json({ error: "Failed to search users", details: err.message });
+        res.status(500).json({ error: "Search failed" });
     }
 });
 
-// --- Save Push Notification Token ---
-router.post('/save-push-token', async (req, res) => {
-    const { userId, token } = req.body;
-    
-    // Allow token to be an empty string to clear it
-    if (!userId || token === undefined) {
-        return res.status(400).json({ error: "User ID and token are required." });
-    }
-    
+// --- 3. Get my contacts (full details) ---
+router.get('/my-contacts/:userId', async (req, res) => {
     try {
-        await User.findByIdAndUpdate(userId, { $set: { pushToken: token } });
-        console.log(`[Push Token] Saved token for user ${userId}`);
-        res.status(200).json({ message: "Token saved successfully." });
+        const user = await User.findById(req.params.userId).populate('contacts', 'name phoneNumber avatarUrl status');
+        if (!user) return res.status(404).json({ error: "User not found" });
+        res.status(200).json(user.contacts);
     } catch (err) {
-        console.error("[Push Token] Error saving token:", err);
-        res.status(500).json({ error: "Failed to save push token." });
+        res.status(500).json(err);
     }
 });
 
-// --- Add contact via QR Code Scan ---
-// This MUST come before any dynamic /:userId routes
+// --- 4. Get my contact IDs (lightweight for map) ---
+router.get('/my-contact-ids/:userId', async (req, res) => {
+    try {
+        const user = await User.findById(req.params.userId).select('contacts');
+        if (!user) return res.status(404).json({ error: "User not found" });
+        res.status(200).json(user.contacts);
+    } catch (err) {
+        res.status(500).json(err);
+    }
+});
+
+// --- 5. Add a contact ---
 router.post('/add-contact', async (req, res) => {
     const { userId, contactId } = req.body;
-
-    if (!userId || !contactId) {
-        return res.status(400).json({ error: 'Missing userId or contactId' });
-    }
-
+    
     if (userId === contactId) {
-        return res.status(400).json({ error: "You can't add yourself" });
+        return res.status(400).json({ error: "You cannot add yourself." });
     }
 
     try {
-        // Find both users
-        const currentUser = await User.findById(userId);
-        const contactUser = await User.findById(contactId);
+        const user = await User.findById(userId);
+        const contact = await User.findById(contactId);
 
-        if (!currentUser || !contactUser) {
-            return res.status(404).json({ error: 'One or both users not found' });
+        if (!user || !contact) {
+            return res.status(404).json({ error: "User or contact not found." });
         }
-        
-        // This logic assumes your User model has a 'contacts' array
-        // If not, you should add: contacts: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }] to your User.js model
-        if (currentUser.contacts && currentUser.contacts.includes(contactId)) {
-            console.log(`[add-contact] Users ${userId} and ${contactId} are already contacts.`);
-            return res.status(200).json({
-                _id: contactUser._id,
-                name: contactUser.name,
-                avatarUrl: contactUser.avatarUrl,
-                message: 'Already contacts'
+
+        if (!user.contacts.includes(contactId)) {
+            user.contacts.push(contactId);
+            await user.save();
+            
+            // Also add user to contact's list (mutual friendship)
+            if (!contact.contacts.includes(userId)) {
+                contact.contacts.push(userId);
+                await contact.save();
+            }
+            
+            // Create a system message to announce the connection
+            const conversationId = [userId, contactId].sort().join('_');
+            
+            const existingMessage = await Message.findOne({ 
+                conversationId, 
+                isSystemMessage: true,
+                text: 'You are now connected.'
             });
+
+            if (!existingMessage) {
+                const systemSenderId = process.env.AI_USER_ID || userId; 
+
+                const systemMessage = new Message({
+                    conversationId,
+                    senderId: systemSenderId,
+                    text: 'You are now connected.',
+                    isGroupChat: false,
+                    isSystemMessage: true 
+                });
+                await systemMessage.save();
+            }
+
+            return res.status(200).json(contact);
+        } else {
+            return res.status(400).json({ error: "User is already in contacts." });
         }
-        
-        // Add each user to the other's contact list
-        await User.findByIdAndUpdate(userId, { 
-            $addToSet: { contacts: contactId } 
-        });
-        await User.findByIdAndUpdate(contactId, { 
-            $addToSet: { contacts: userId } 
-        });
-
-        // Create a system message to establish the chat link
-        const conversationId = [userId, contactId].sort().join('_');
-        const systemMessage = new Message({
-            conversationId,
-            senderId: null, 
-            text: 'You are now connected.',
-            isGroupChat: false,
-            isSystemMessage: true 
-        });
-        await systemMessage.save();
-
-        console.log(`[add-contact] Successfully connected ${userId} and ${contactId}.`);
-        
-        res.status(201).json({
-            _id: contactUser._id,
-            name: contactUser.name,
-            avatarUrl: contactUser.avatarUrl
-        });
-
-    } catch (error) {
-        console.error("Error in /add-contact:", error);
-        res.status(500).json({ error: 'Server error while adding contact' });
+    } catch (err) {
+        console.error("Add contact error:", err);
+        res.status(500).json(err);
     }
 });
 
-
-// ---
-// SECTION 2: DYNAMIC ROUTES (must come last)
-// ---
-
-// --- Get all contact IDs for the map ---
-// This route is dynamic, so it comes after specific routes
-router.get('/my-contact-ids/:userId', async (req, res) => {
-  const { userId } = req.params;
-  if (!mongoose.Types.ObjectId.isValid(userId)) {
-    return res.status(400).json({ error: "Invalid user ID format." });
-  }
-
-  try {
-    // This logic must match server.js
-    // It now reads from the 'contacts' array, which /add-contact updates
-    const user = await User.findById(userId).select('contacts').lean();
-    if (!user) {
-        return res.status(404).json({ error: 'User not found' });
+// --- 6. Get User Profile (Public Info) ---
+router.get('/:userId', async (req, res) => {
+    try {
+        const user = await User.findById(req.params.userId).select('name avatarUrl status phoneNumber');
+        if (!user) return res.status(404).json({ error: "User not found" });
+        res.status(200).json(user);
+    } catch (err) {
+        res.status(500).json(err);
     }
-    
-    const contactIds = user.contacts || [];
-    console.log(`[Map Contacts] Found ${contactIds.length} contacts for user ${userId}`);
-    res.status(200).json(contactIds);
-
-  } catch (err) {
-    console.error(`[Map Contacts] Error fetching contact IDs for ${userId}:`, err);
-    res.status(500).json({ error: "Failed to fetch contact IDs", details: err.message });
-  }
 });
 
-// --- Update user profile ---
-// This is the most "greedy" route, so it must be last
+// --- 7. Update User Profile ---
 router.put('/:userId', async (req, res) => {
+     const { userId } = req.params;
+     const { name, status, avatarUrl, discoveryRadius, locationBlockedContacts } = req.body;
+
      try {
-         const { userId } = req.params;
-         const { name, status, avatarUrl } = req.body;
          const updatedFields = {};
          if (name !== undefined) updatedFields.name = name;
          if (status !== undefined) updatedFields.status = status;
          if (avatarUrl !== undefined) updatedFields.avatarUrl = avatarUrl;
+         
+         if (discoveryRadius !== undefined) {
+            const radius = parseInt(discoveryRadius, 10);
+            if (radius >= 10 && radius <= 1000) {
+                 updatedFields.discoveryRadius = radius;
+            }
+         }
+
+         // Update Location Block List
+         if (locationBlockedContacts !== undefined && Array.isArray(locationBlockedContacts)) {
+            updatedFields.locationBlockedContacts = locationBlockedContacts;
+         }
 
          const updatedUser = await User.findByIdAndUpdate(
              userId,
@@ -205,6 +190,128 @@ router.put('/:userId', async (req, res) => {
          console.error("Error updating user:", err);
          res.status(500).json({ error: 'Failed to update user profile', details: err.message });
      }
+});
+
+// --- 8. Save Push Token ---
+router.post('/save-push-token', async (req, res) => {
+    const { userId, token } = req.body;
+    try {
+        await User.findByIdAndUpdate(userId, { pushToken: token });
+        res.status(200).json({ message: "Token updated" });
+    } catch (err) {
+        res.status(500).json(err);
+    }
+});
+
+// --- 9. Block User ---
+router.post('/block', async (req, res) => {
+  const { userId, blockId } = req.body;
+  try {
+    await User.findByIdAndUpdate(userId, {
+      $addToSet: { blockedUsers: blockId } 
+    });
+    res.status(200).json({ message: "User blocked." });
+  } catch (err) {
+    res.status(500).json(err);
+  }
+});
+
+// --- 10. Unblock User ---
+router.post('/unblock', async (req, res) => {
+  const { userId, blockId } = req.body;
+  try {
+    await User.findByIdAndUpdate(userId, {
+      $pull: { blockedUsers: blockId }
+    });
+    res.status(200).json({ message: "User unblocked." });
+  } catch (err) {
+    res.status(500).json(err);
+  }
+});
+
+// --- 11. Report User ---
+router.post('/report', async (req, res) => {
+  const { reporter, reportedUser, reason, description } = req.body;
+
+  if (!reporter || !reportedUser || !reason) {
+    return res.status(400).json({ error: "Missing required fields." });
+  }
+
+  try {
+    const newReport = new Report({
+      reporter,
+      reportedUser,
+      reason,
+      description
+    });
+
+    await newReport.save();
+    
+    console.log(`[Report] User ${reporter} reported ${reportedUser} for ${reason}`);
+    res.status(201).json({ message: "Report submitted successfully." });
+
+  } catch (err) {
+    console.error("Report error:", err);
+    res.status(500).json({ error: "Failed to submit report." });
+  }
+});
+
+// --- 12. DELETE ACCOUNT ---
+router.delete('/:userId', async (req, res) => {
+  const { userId } = req.params;
+
+  try {
+    console.log(`[Delete Account] Starting cleanup for user: ${userId}`);
+
+    // 1. Delete Encryption Keys
+    await Key.findOneAndDelete({ userId });
+
+    // 2. Delete Geo-Features created by user
+    await GeoNote.deleteMany({ createdBy: userId });
+    await GeoDrop.deleteMany({ createdBy: userId });
+    
+    // 3. End active Safe Circles
+    await SafeCircle.deleteMany({ createdBy: userId });
+    // Remove user from other people's Safe Circles
+    await SafeCircle.updateMany(
+      { members: userId },
+      { $pull: { members: userId } }
+    );
+
+    // 4. Remove user from Groups
+    await Group.updateMany(
+      { members: userId },
+      { $pull: { members: userId } }
+    );
+
+    // 5. Delete Ghost Sessions
+    await GhostSession.deleteMany({ sharerId: userId });
+
+    // 6. Delete the User profile itself
+    const deletedUser = await User.findByIdAndDelete(userId);
+
+    if (!deletedUser) {
+      return res.status(404).json({ error: "User not found." });
+    }
+
+    console.log(`[Delete Account] Successfully deleted user ${userId}`);
+    res.status(200).json({ message: "Account deleted successfully." });
+
+  } catch (err) {
+    console.error("[Delete Account] Error:", err);
+    res.status(500).json({ error: "Failed to delete account." });
+  }
+});
+// --- NEW: Get List of Blocked Users ---
+router.get('/blocked-users/:userId', async (req, res) => {
+  try {
+    const user = await User.findById(req.params.userId).populate('blockedUsers', 'name avatarUrl phoneNumber');
+    if (!user) return res.status(404).json({ error: "User not found" });
+    res.status(200).json(user.blockedUsers);
+  } catch (err) {
+    console.error("Error fetching blocked users:", err);
+    res.status(500).json({ error: "Failed to fetch blocked users" });
+  }
 });
 
 module.exports = router;

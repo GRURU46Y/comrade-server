@@ -17,39 +17,42 @@ const keyRoutes = require('./routes/keys');
 const messageRoutes = require('./routes/messages');
 const userRoutes = require('./routes/users');
 const uploadRoutes = require('./routes/upload');
-const safeCircleRoutes = require('./routes/safeCircle'); // Feature: Safe Circle
-const geoNoteRoutes = require('./routes/geoNotes'); // Feature: Geo-Note
-const geoDropRoutes = require('./routes/geoDrops'); // Feature: Geo-Drop
+const safeCircleRoutes = require('./routes/safeCircle'); 
+const geoNoteRoutes = require('./routes/geoNotes'); 
+const geoDropRoutes = require('./routes/geoDrops'); 
+const aiRoutes = require('./routes/ai'); 
 
 // --- Import Mongoose Models ---
 const User = require('./models/User');
 const Message = require('./models/Message');
 const Group = require('./models/Group');
-const SafeCircle = require('./models/SafeCircle'); // Feature: Safe Circle
-const GeoNote = require('./models/GeoNote'); // Feature: Geo-Note
-const GeoDrop = require('./models/GeoDrop'); // Feature: Geo-Drop
+const SafeCircle = require('./models/SafeCircle'); 
+const GeoNote = require('./models/GeoNote'); 
+const GeoDrop = require('./models/GeoDrop'); 
+const GhostSession = require('./models/GhostSession');
 
 // --- CONSTANTS ---
 const INACTIVITY_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
 const CHECK_INTERVAL_MS = 60 * 1000; // 1 minute
-const ARRIVAL_THRESHOLD_METERS = 25; // 25 meters (about 82 feet)
-const GEONOTE_DISCOVERY_RADIUS_METERS = 100; // 15 meters (about 49 feet)
-const GEODROP_DISCOVERY_RADIUS_METERS = 100; // 50 meters for Geo-Drops
+const ARRIVAL_THRESHOLD_METERS = 25; // User must be within 25m of destination
+const DEFAULT_DISCOVERY_RADIUS_METERS = 100; 
+const PORT = process.env.PORT || 3000;
+const AI_USER_ID = process.env.AI_USER_ID; 
 
 // --- Server & App Initialization ---
 const app = express();
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: {
-    origin: "*", // Allow all connections. For production, restrict this.
+    origin: "*",
   },
-  transports: ['websocket'], // Force WebSocket for mobile stability
+  transports: ['websocket'], 
 });
-const expo = new Expo(); // Initialize Expo SDK
+const expo = new Expo(); 
 
 // --- Middleware ---
-app.use(cors()); // Enable CORS for all routes
-app.use(express.json()); // Parse JSON request bodies
+app.use(cors()); 
+app.use(express.json()); 
 
 // --- API Route Mounting ---
 app.use('/api/auth', authRoutes);
@@ -62,40 +65,34 @@ app.use('/api/users', userRoutes);
 app.use('/api/upload', uploadRoutes);
 app.use('/api/safecircle', safeCircleRoutes);
 app.use('/api/geonotes', geoNoteRoutes);
-app.use('/api/geodrops', geoDropRoutes); // <-- ADDED FOR GEO-DROPS
+app.use('/api/geodrops', geoDropRoutes);
+app.use('/api/ai', aiRoutes); 
 app.get('/health', (req, res) => {
   res.status(200).json({ status: "ok" });
 });
 
 // --- Real-time Socket.io Logic ---
 
-const userSocketMap = new Map(); // <userId, socket.id>
-const socketUserMap = new Map(); // <socket.id, userId>
-const userLocationMap = new Map(); // <userId, { location, batteryInfo, status, name, avatarUrl, isOnline, lastSeen }>
-
-// Stores active sessions for fast lookups: <creatorUserId, sessionData>
+const userSocketMap = new Map(); 
+const socketUserMap = new Map(); 
+const userLocationMap = new Map(); 
+const userPreferencesMap = new Map(); 
 const activeSafeCircles = new Map(); 
 
-// --- HELPER: Broadcast to Contacts (Security) ---
-/**
- * Securely broadcasts an event only to a user's contacts.
- * @param {string} fromUserId - The user ID who is sending the update.
- * @param {string} event - The socket event name (e.g., 'location-update').
- * @param {object} data - The payload to send.
- */
+// --- Helper Functions ---
 async function broadcastToContacts(fromUserId, event, data) {
   try {
-    const user = await User.findById(fromUserId).select('contacts').lean();
+    const user = await User.findById(fromUserId).select('contacts locationBlockedContacts');
+    if (!user || !user.contacts) return;
     
-    if (!user || !user.contacts) {
-      // console.log(`[broadcastToContacts] User ${fromUserId} has no contacts to broadcast to.`);
-      return;
-    }
-    
-    const contactIds = user.contacts.map(id => id.toString());
+    for (const contactId of user.contacts) {
+      // Check if the sharer has blocked this contact from seeing their location
+      const isBlocked = user.locationBlockedContacts.some(blockedId => blockedId.equals(contactId));
+      if (isBlocked) {
+        continue; // Skip this contact
+      }
 
-    for (const contactId of contactIds) {
-      const contactSocketId = userSocketMap.get(contactId);
+      const contactSocketId = userSocketMap.get(contactId.toString());
       if (contactSocketId) {
         io.to(contactSocketId).emit(event, data);
       }
@@ -104,21 +101,10 @@ async function broadcastToContacts(fromUserId, event, data) {
     console.error(`❌ Error in broadcastToContacts for user ${fromUserId}:`, error);
   }
 }
-
-// --- HELPER: Notify Safe Circle Members ---
-/**
- * Notifies all members of a Safe Circle about an event (e.g., disconnect, safe arrival)
- * and deactivates the session.
- * @param {string} creatorId - The user ID of the person being monitored.
- * @param {string} alertType - 'user-disconnect', 'inactive', 'safe-arrival'.
- * @param {object} payload - Extra data (e.g., lastKnownLocation).
- */
 async function notifyCircleMembers(creatorId, alertType, payload) {
   const session = activeSafeCircles.get(creatorId);
   if (!session) return;
-
   console.log(`[Safe Circle] Notifying members of session ${session.sessionId} about ${alertType}.`);
-
   const alertPayload = {
     sessionId: session.sessionId,
     creatorId: creatorId,
@@ -126,16 +112,12 @@ async function notifyCircleMembers(creatorId, alertType, payload) {
     alertType: alertType,
     ...payload,
   };
-
-  // Notify all online members
   for (const memberId of session.members) {
     const memberSocketId = userSocketMap.get(memberId.toString());
     if (memberSocketId) {
       io.to(memberSocketId).emit('safe-circle-alert', alertPayload);
     }
   }
-  
-  // Deactivate the session in memory and in the database
   activeSafeCircles.delete(creatorId);
   try {
     await SafeCircle.findByIdAndUpdate(session.sessionId, { $set: { isActive: false } });
@@ -144,20 +126,44 @@ async function notifyCircleMembers(creatorId, alertType, payload) {
     console.error(`[Safe Circle] Failed to update session ${session.sessionId} in DB:`, dbError);
   }
 }
-// --- END NEW HELPER ---
 
+async function findActiveGhostRecipients(sharerId) {
+  const recipientSocketIds = new Set();
+  try {
+    const sessions = await GhostSession.find({ sharerId }).lean();
+    if (sessions.length === 0) {
+      return recipientSocketIds;
+    }
 
+    const allRecipientUserIds = new Set();
+    for (const session of sessions) {
+      for (const id of session.recipientIds) {
+        allRecipientUserIds.add(id.toString());
+      }
+    }
+
+    for (const userId of allRecipientUserIds) {
+      const socketId = userSocketMap.get(userId);
+      if (socketId) {
+        recipientSocketIds.add(socketId);
+      }
+    }
+  } catch (error) {
+    console.error(`[Ghost Mode] Error finding recipients for ${sharerId}:`, error);
+  }
+  return recipientSocketIds;
+}
+
+// --- Main Socket Connection Handler ---
 io.on('connection', (socket) => {
   console.log(`✅ User connected: ${socket.id}`);
 
-  // --- Handle User Connection (MODIFIED) ---
   socket.on('add-user', async (userId) => {
     if (!userId) return;
     console.log(`Adding user ${userId} with socket ${socket.id}`);
     userSocketMap.set(userId, socket.id);
     socketUserMap.set(socket.id, userId);
 
-    // Also update their map status if they exist
     if (userLocationMap.has(userId)) {
         const existingData = userLocationMap.get(userId);
         existingData.isOnline = true;
@@ -166,22 +172,24 @@ io.on('connection', (socket) => {
         broadcastToContacts(userId, 'location-update', { userId, ...existingData });
     }
 
-    // --- MODIFIED FOR SAFE CIRCLE ---
     try {
+      const user = await User.findById(userId).select('discoveryRadius').lean();
+      const radius = user?.discoveryRadius || DEFAULT_DISCOVERY_RADIUS_METERS;
+      userPreferencesMap.set(userId, { discoveryRadius: radius });
+      console.log(`[Prefs] Cached radius for ${userId}: ${radius}m`);
+        
       const activeSession = await SafeCircle.findOne({ createdBy: userId, isActive: true })
-        .populate('createdBy', 'name avatarUrl'); // Get creator's info
+        .populate('createdBy', 'name avatarUrl');
         
       if (activeSession) {
         console.log(`[Safe Circle] User ${userId} reconnected with active session ${activeSession._id}`);
-        
         const lastKnownLocation = userLocationMap.has(userId) ? userLocationMap.get(userId).location : null;
-
         activeSafeCircles.set(userId, {
           sessionId: activeSession._id.toString(),
           members: activeSession.members.map(id => id.toString()),
-          destination: activeSession.destination, // <-- Load destination
+          destination: activeSession.destination,
           lastKnownLocation: lastKnownLocation,
-          lastMoved: Date.now(), // <-- Set lastMoved timestamp
+          lastMoved: Date.now(),
           createdBy: { 
              name: activeSession.createdBy.name,
              avatarUrl: activeSession.createdBy.avatarUrl
@@ -189,9 +197,8 @@ io.on('connection', (socket) => {
         });
       }
     } catch (err) {
-      console.error(`[Safe Circle] Error checking active sessions for user ${userId}:`, err);
+      console.error(`[Prefs/SafeCircle] Error checking active sessions/prefs for user ${userId}:`, err);
     }
-    // --- END MODIFIED BLOCK ---
     
     broadcastToContacts(userId, 'user-status-change', {
       userId: userId,
@@ -199,25 +206,81 @@ io.on('connection', (socket) => {
     });
   });
 
-  // --- Handle Messaging ---
-  socket.on('send-message', async ({ to, message, tempId, senderId, isGroupChat, repliedToMessageId }) => {
+  socket.on('send-message', async (payload) => {
+    const { to, message, tempId, senderId, isGroupChat, repliedToMessageId, 
+            messageType, fileName, fileSize } = payload;
+            
     try {
       let conversationId;
       let recipientSocketId = null;
       let recipientId = null; 
 
       if (isGroupChat) {
-        conversationId = to; // 'to' is the groupId
+        conversationId = to;
       } else {
         conversationId = [senderId, to].sort().join('_');
         recipientId = to; 
         recipientSocketId = userSocketMap.get(to);
       }
 
+      // --- AI BOT INTERCEPTION ---
+      if (recipientId === AI_USER_ID) {
+        console.log(`[AI Bot] Intercepted message for AI from ${senderId}`);
+        
+        const userMessage = new Message({
+          conversationId, senderId, text: message, messageType: 'text',
+          isGroupChat: false, repliedToMessageId: repliedToMessageId || null
+        });
+        const savedUserMessage = await userMessage.save();
+        
+        const populatedUserMessage = await Message.findById(savedUserMessage._id)
+          .populate('senderId', 'name avatarUrl')
+          .populate({
+            path: 'repliedToMessageId',
+            select: 'text senderId messageType fileName',
+            populate: { path: 'senderId', select: 'name' }
+          });
+        socket.emit('message-sent-confirmation', {
+          tempId: tempId,
+          savedMessage: populatedUserMessage.toObject()
+        });
+
+        const aiResponse = await fetch(`http://localhost:${PORT}/api/ai/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            conversationId: conversationId,
+            prompt: message,
+            senderId: senderId
+          })
+        });
+        
+        const aiData = await aiResponse.json();
+        if (!aiResponse.ok) throw new Error(aiData.error || 'AI response failed');
+        socket.emit('receive-message', aiData.aiMessage);
+        
+        return; 
+      }
+      // --- END AI BOT INTERCEPTION ---
+
+      // --- Block Check ---
+      if (!isGroupChat) {
+        const recipient = await User.findById(to);
+        if (recipient && recipient.blockedUsers && recipient.blockedUsers.includes(senderId)) {
+          console.warn(`[Message] Blocked: ${senderId} tried to message ${to}`);
+          socket.emit('message-send-error', { tempId: tempId, error: "You have been blocked by this user." });
+          return;
+        }
+      }
+      // --- End Block Check ---
+
       const newMessage = new Message({
         conversationId,
         senderId,
         text: message,
+        messageType: messageType || 'text', // Will be 'e2e' if encrypted
+        fileName: fileName || null,
+        fileSize: fileSize || null,
         isGroupChat,
         repliedToMessageId: repliedToMessageId || null
       });
@@ -227,7 +290,7 @@ io.on('connection', (socket) => {
         .populate('senderId', 'name avatarUrl')
         .populate({
           path: 'repliedToMessageId',
-          select: 'text senderId',
+          select: 'text senderId messageType fileName',
           populate: { path: 'senderId', select: 'name' }
         });
       
@@ -249,14 +312,16 @@ io.on('connection', (socket) => {
               offlineMembers, 
               populatedObject.senderId.name,
               group.name,
-              message
+              message,
+              messageType // Pass the messageType here
             );
           }
         }
         
         socket.to(conversationId).emit('receive-message', populatedObject);
         await Group.findByIdAndUpdate(conversationId, {
-            lastMessage: message,
+            // --- FIX: Store correct last message preview ---
+            lastMessage: messageType === 'e2e' ? '🔒 Encrypted Message' : message, 
             lastMessageTime: savedMessage.createdAt
         });
 
@@ -268,7 +333,8 @@ io.on('connection', (socket) => {
           [recipientId],
           populatedObject.senderId.name,
           populatedObject.senderId.name,
-          message
+          message,
+          messageType // Pass the messageType here
         );
       }
     } catch (error) {
@@ -280,7 +346,103 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- Handle Message Deletion ---
+  socket.on('start-ghost-session', async (data, callback) => {
+    const sharerId = socketUserMap.get(socket.id);
+    const { durationInMinutes, recipientId, groupId, conversationId } = data;
+
+    if (!sharerId || !conversationId) return callback({ ok: false, error: 'Missing user or conversation ID.' });
+
+    try {
+      let recipientIds = [];
+      let messageText = '';
+
+      if (groupId) {
+        const group = await Group.findById(groupId).select('members').lean();
+        recipientIds = group.members.map(id => id.toString());
+        messageText = `shared their live location with the group for ${durationInMinutes} minutes.`;
+      } else if (recipientId) {
+        recipientIds = [recipientId, sharerId]; 
+        messageText = `shared their live location for ${durationInMinutes} minutes.`;
+      } else {
+        return callback({ ok: false, error: 'Missing recipientId or groupId.' });
+      }
+
+      const expiresAt = new Date(Date.now() + durationInMinutes * 60 * 1000);
+
+      const newSession = new GhostSession({
+        sharerId,
+        recipientIds,
+        groupId: groupId || null,
+        expiresAt,
+        conversationId
+      });
+      await newSession.save();
+
+      const systemMessage = new Message({
+        conversationId,
+        senderId: sharerId,
+        text: messageText,
+        isGroupChat: !!groupId,
+        isSystemMessage: true,
+        messageType: 'system'
+      });
+      const savedMsg = await systemMessage.save();
+      const populatedMsg = await Message.findById(savedMsg._id)
+          .populate('senderId', 'name avatarUrl').lean();
+
+      for (const id of recipientIds) {
+        const socketId = userSocketMap.get(id);
+        if (socketId) {
+          io.to(socketId).emit('receive-message', populatedMsg);
+        }
+      }
+      
+      callback({ ok: true });
+    } catch (error) {
+      console.error('[Ghost Mode] Error starting session:', error);
+      callback({ ok: false, error: error.message });
+    }
+  });
+
+  socket.on('stop-ghost-session', async (data, callback) => {
+    const sharerId = socketUserMap.get(socket.id);
+    const { conversationId } = data;
+
+    if (!sharerId || !conversationId) return callback({ ok: false, error: 'Missing user or conversation ID.' });
+
+    try {
+      const session = await GhostSession.findOneAndDelete({ sharerId, conversationId });
+      
+      if (!session) {
+        return callback({ ok: true, message: 'No active session found.' });
+      }
+
+      const systemMessage = new Message({
+        conversationId,
+        senderId: sharerId,
+        text: 'stopped sharing their live location.',
+        isGroupChat: !!session.groupId,
+        isSystemMessage: true,
+        messageType: 'system'
+      });
+      const savedMsg = await systemMessage.save();
+      const populatedMsg = await Message.findById(savedMsg._id)
+          .populate('senderId', 'name avatarUrl').lean();
+
+      for (const id of session.recipientIds) {
+        const socketId = userSocketMap.get(id.toString());
+        if (socketId) {
+          io.to(socketId).emit('receive-message', populatedMsg);
+        }
+      }
+      
+      callback({ ok: true });
+    } catch (error) {
+      console.error('[Ghost Mode] Error stopping session:', error);
+      callback({ ok: false, error: error.message });
+    }
+  });
+
   socket.on('delete-message', async ({ messageId, recipientId, isGroupChat, conversationId }) => {
     try {
       await Message.findByIdAndDelete(messageId);
@@ -297,7 +459,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- Handle Message Editing ---
   socket.on('edit-message', async ({ messageId, newText, conversationId, isGroupChat, recipientId }) => {
     try {
       const updatedMessage = await Message.findByIdAndUpdate(
@@ -308,7 +469,7 @@ io.on('connection', (socket) => {
       .populate('senderId', 'name avatarUrl')
       .populate({
           path: 'repliedToMessageId',
-          select: 'text senderId',
+          select: 'text senderId messageType fileName',
           populate: { path: 'senderId', select: 'name' }
       });
 
@@ -329,7 +490,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- Handle Message Reactions ---
   socket.on('react-to-message', async ({ messageId, userId, emoji, conversationId, isGroupChat, recipientId }) => {
     try {
       const message = await Message.findById(messageId);
@@ -350,7 +510,7 @@ io.on('connection', (socket) => {
         .populate('senderId', 'name avatarUrl')
         .populate({
           path: 'repliedToMessageId',
-          select: 'text senderId',
+          select: 'text senderId messageType fileName',
           populate: { path: 'senderId', select: 'name' }
         })
         .populate('reactions.userId', 'name'); 
@@ -372,24 +532,35 @@ io.on('connection', (socket) => {
       console.error(`❌ Error on 'react-to-message':`, error);
     }
   });
-
-  // --- Handle Read Receipts ---
+  
+  // --- THIS IS THE MODIFIED BLOCK ---
   socket.on('mark-as-read', async ({ conversationId, recipientId }) => {
     try {
       await Message.updateMany(
         { conversationId: conversationId, senderId: recipientId, isRead: false },
         { $set: { isRead: true } }
       );
+      
+      // Let the other user know their messages were read
       const senderSocketId = userSocketMap.get(recipientId);
       if (senderSocketId) {
         io.to(senderSocketId).emit('messages-read', { convoId: conversationId });
       }
+      
+      // --- ADDED: Notify the *reading* user (you) ---
+      // This tells ContactsScreen to update its UI immediately
+      socket.emit('unread-count-updated', {
+        conversationId: conversationId,
+        unreadCount: 0 
+      });
+      // --- END ADDED ---
+
     } catch (error) {
       console.error(`❌ Error on 'mark-as-read':`, error);
     }
   });
+  // --- END MODIFIED BLOCK ---
 
-  // --- Handle Typing Indicators ---
   socket.on('typing', ({ to, isGroupChat, fromName }) => {
     const fromUserId = socketUserMap.get(socket.id);
     if (isGroupChat) {
@@ -416,7 +587,6 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- Handle Group Room Subscriptions ---
   socket.on('join-group-room', ({ groupId }) => {
     console.log(`User ${socket.id} joining group room: ${groupId}`);
     socket.join(groupId);
@@ -427,219 +597,131 @@ io.on('connection', (socket) => {
     socket.leave(groupId);
   });
 
-  // --- Handle User Status ---
   socket.on('check-status', (recipientId, callback) => {
     const isOnline = userSocketMap.has(recipientId);
     callback({ isOnline, lastSeen: null });
   });
 
-  // --- MODIFIED: Handle Map Location Sharing (FIXED) ---
   socket.on('update-location', async (data) => {
     const userId = socketUserMap.get(socket.id);
     if (!userId) return;
 
-    // --- MODIFIED FOR SAFE CIRCLE (INACTIVITY & ARRIVAL) ---
     if (activeSafeCircles.has(userId)) {
       const session = activeSafeCircles.get(userId);
-      const newLocation = data ? { latitude: data.latitude, longitude: data.longitude } : null;
+      session.lastMoved = Date.now();
+      session.lastKnownLocation = data ? { latitude: data.latitude, longitude: data.longitude } : null;
+      activeSafeCircles.set(userId, session);
 
-      // --- 1. Check for Arrival ---
-      if (newLocation && session.destination?.coordinates) {
-        const destinationCoords = {
-          latitude: session.destination.coordinates[1], // GeoJSON is [lon, lat]
-          longitude: session.destination.coordinates[0]
-        };
-        
-        const distanceToDest = haversine(newLocation, destinationCoords, { unit: 'meter' });
+      if (data && session.destination) {
+        const distanceToDest = haversine(
+          { latitude: data.latitude, longitude: data.longitude },
+          { latitude: session.destination.coordinates[1], longitude: session.destination.coordinates[0] }
+        ) * 1000; // in meters
 
-        if (distanceToDest <= ARRIVAL_THRESHOLD_METERS) {
-          console.log(`[Safe Circle] User ${userId} has arrived at their destination!`);
-          notifyCircleMembers(userId, 'safe-arrival', {
-            message: `${session.createdBy.name} has arrived safely.`
-          });
-          // notifyCircleMembers already deactivates the session,
-          // so the rest of this logic block will be skipped.
-        }
-      }
-
-      // --- 2. Check for Inactivity (if still active) ---
-      if (activeSafeCircles.has(userId)) { // Check again in case arrival was triggered
-        let hasMoved = false;
-        if (newLocation && session.lastKnownLocation) {
-          const distance = haversine(session.lastKnownLocation, newLocation, { unit: 'meter' });
-          if (distance > 20) { // Only count as "moved" if they travel > 20 meters
-            hasMoved = true;
-          }
-        } else if (newLocation && !session.lastKnownLocation) {
-          hasMoved = true;
-        }
-        
-        if (hasMoved) {
-          session.lastKnownLocation = newLocation;
-          session.lastMoved = Date.now();
-          activeSafeCircles.set(userId, session);
+        if (distanceToDest < ARRIVAL_THRESHOLD_METERS) {
+          console.log(`[Safe Circle] User ${userId} has arrived at destination!`);
+          notifyCircleMembers(userId, 'safe-arrival', { message: 'Arrived safely.' });
         }
       }
     }
-    // --- END MODIFIED BLOCK ---
     
-    // --- NEW: GEO-NOTE DISCOVERY LOGIC ---
-    if (data) { // Only check if data (location) is present
+    if (data) {
+      const userPrefs = userPreferencesMap.get(userId) || { discoveryRadius: DEFAULT_DISCOVERY_RADIUS_METERS };
+      const userDiscoveryRadius = userPrefs.discoveryRadius;
       try {
-        const userGeoJsonLocation = {
-          type: "Point",
-          coordinates: [data.longitude, data.latitude] // [lon, lat]
-        };
-        
-        // Find notes near the user, that are visible to them,
-        // and that they have NOT discovered yet.
+        const userGeoJsonLocation = { type: "Point", coordinates: [data.longitude, data.latitude] };
         const notesFound = await GeoNote.find({
-          location: {
-            $near: {
-              $geometry: userGeoJsonLocation,
-              $maxDistance: GEONOTE_DISCOVERY_RADIUS_METERS
-            }
-          },
+          location: { $near: { $geometry: userGeoJsonLocation, $maxDistance: userDiscoveryRadius } },
           visibleTo: userId,
-          discoveredBy: { $ne: userId } // $ne = Not Equal (not in the array)
-        }).populate('createdBy', 'name avatarUrl'); // Populate creator info
-
-        if (notesFound.length > 0) {
-          for (const note of notesFound) {
-            console.log(`[Geo-Note] User ${userId} discovered note ${note._id}`);
-            
-            // 1. Notify the user
-            io.to(socket.id).emit('receive-geo-note', note);
-            
-            // 2. Mark as discovered (using $addToSet to prevent duplicates)
-            await GeoNote.updateOne(
-              { _id: note._id },
-              { $addToSet: { discoveredBy: userId } }
-            );
-          }
+          discoveredBy: { $ne: userId }
+        }).populate('createdBy', 'name avatarUrl');
+        for (const note of notesFound) {
+          io.to(socket.id).emit('receive-geo-note', note);
+          await GeoNote.updateOne({ _id: note._id }, { $addToSet: { discoveredBy: userId } });
         }
-      } catch (err) {
-        console.error(`❌ Error during Geo-Note discovery for user ${userId}:`, err);
-      }
-    }
-    // --- END GEO-NOTE LOGIC ---
-
-    // --- NEW: GEO-DROP DISCOVERY LOGIC ---
-    if (data) { // Only check if data (location) is present
+      } catch (err) { console.error(`❌ Error during Geo-Note discovery:`, err); }
+      
       try {
-        const userGeoJsonLocation = {
-          type: "Point",
-          coordinates: [data.longitude, data.latitude] // [lon, lat]
-        };
-        
-        // Find drops near the user, for them, and not yet discovered
+        const userGeoJsonLocation = { type: "Point", coordinates: [data.longitude, data.latitude] };
         const dropsFound = await GeoDrop.find({
-          location: {
-            $near: {
-              $geometry: userGeoJsonLocation,
-              $maxDistance: GEODROP_DISCOVERY_RADIUS_METERS
-            }
-          },
+          location: { $near: { $geometry: userGeoJsonLocation, $maxDistance: userDiscoveryRadius } },
           recipientId: userId,
           isDiscovered: false
         }).populate('createdBy', 'name avatarUrl');
-
-        if (dropsFound.length > 0) {
-          for (const drop of dropsFound) {
-            console.log(`[Geo-Drop] User ${userId} discovered drop ${drop._id}`);
-            
-            // 1. Notify the user
-            io.to(socket.id).emit('receive-geo-drop', drop);
-            
-            // 2. Mark as discovered
-            await GeoDrop.updateOne(
-              { _id: drop._id },
-              { $set: { isDiscovered: true } }
-            );
-          }
+        for (const drop of dropsFound) {
+          io.to(socket.id).emit('receive-geo-drop', drop);
+          await GeoDrop.updateOne({ _id: drop._id }, { $set: { isDiscovered: true } });
         }
-      } catch (err) {
-        console.error(`❌ Error during Geo-Drop discovery for user ${userId}:`, err);
-      }
+      } catch (err) { console.error(`❌ Error during Geo-Drop discovery:`, err); }
     }
-    // --- END GEO-DROP LOGIC ---
-
 
     if (data) {
-      // User is sharing or updating.
       const user = await User.findById(userId).select('name avatarUrl');
       if (!user) return; 
-
       const locationData = {
-        location: { 
-          latitude: data.latitude,
-          longitude: data.longitude,
-        },
-        batteryInfo: data.batteryInfo, 
-        status: data.status,         
-        name: user.name,
-        avatarUrl: user.avatarUrl,
-        isOnline: true,
-        lastSeen: null
+        location: { latitude: data.latitude, longitude: data.longitude },
+        batteryInfo: data.batteryInfo, status: data.status,         
+        name: user.name, avatarUrl: user.avatarUrl,
+        isOnline: true, lastSeen: null
       };
-      
       userLocationMap.set(userId, locationData);
       broadcastToContacts(userId, 'location-update', { userId, ...locationData });
-
     } else {
-      // User is manually turning off location (Ghost Mode)
       if (userLocationMap.has(userId)) {
           const existingData = userLocationMap.get(userId);
-          existingData.isOnline = false; // Mark as offline
+          existingData.isOnline = false;
           existingData.lastSeen = new Date();
           userLocationMap.set(userId, existingData);
           broadcastToContacts(userId, 'location-update', { userId, ...existingData });
       }
     }
-  });
-  // --- END MODIFIED ---
 
-  // --- NEW: Handle Battery Only Update ---
+    if (data) {
+      const recipientSocketIds = await findActiveGhostRecipients(userId);
+      if (recipientSocketIds.size > 0) {
+        const ghostData = {
+          userId: userId,
+          location: { latitude: data.latitude, longitude: data.longitude }
+        };
+        for (const socketId of recipientSocketIds) {
+          if (socketId !== socket.id) { 
+            io.to(socketId).emit('ghost-location-update', ghostData);
+          }
+        }
+      }
+    }
+  });
+
   socket.on('update-battery', async (batteryInfo) => {
     const userId = socketUserMap.get(socket.id);
     if (!userId || !userLocationMap.has(userId)) return;
-
     const existingData = userLocationMap.get(userId);
     existingData.batteryInfo = batteryInfo;
-    
     userLocationMap.set(userId, existingData);
     broadcastToContacts(userId, 'location-update', { userId, ...existingData });
   });
-  // --- END NEW ---
 
-  // --- Handle Request All Locations ---
   socket.on('request-all-locations', async (callback) => {
     const userId = socketUserMap.get(socket.id);
     if (!userId) return callback({});
-
     try {
       const user = await User.findById(userId).select('contacts').lean();
       if (!user || !user.contacts) return callback({});
-      
       const contactIds = new Set(user.contacts.map(id => id.toString()));
-
       const contactLocations = {};
       for (const [mapUserId, locationData] of userLocationMap.entries()) {
         if (contactIds.has(mapUserId)) {
           contactLocations[mapUserId] = locationData;
         }
       }
-      
       callback(contactLocations);
-
     } catch (error) {
       console.error(`❌ Error on 'request-all-locations':`, error);
       callback({});
     }
   });
 
-  // --- Handle Profile Info Update ---
-  socket.on('update-user-info', async ({ name, avatarUrl, status }) => {
+  socket.on('update-user-info', async ({ name, avatarUrl, status, discoveryRadius }) => {
     const userId = socketUserMap.get(socket.id);
     if (!userId) return;
 
@@ -648,50 +730,69 @@ io.on('connection', (socket) => {
       if (name !== undefined) existingData.name = name;
       if (avatarUrl !== undefined) existingData.avatarUrl = avatarUrl;
       if (status !== undefined) existingData.status = status;
-      
       userLocationMap.set(userId, existingData);
       broadcastToContacts(userId, 'location-update', { userId, ...existingData });
     }
+    
+    if (discoveryRadius !== undefined) {
+      if (userPreferencesMap.has(userId)) {
+        const prefs = userPreferencesMap.get(userId);
+        prefs.discoveryRadius = discoveryRadius;
+        userPreferencesMap.set(userId, prefs);
+      } else {
+        userPreferencesMap.set(userId, { discoveryRadius: discoveryRadius });
+      }
+      console.log(`[Prefs] Updated discovery radius for ${userId} to ${discoveryRadius}m`);
+    }
   });
 
-  // --- NEW: Handle End Safe Circle ---
+  socket.on('notify-safecircle-members', async ({ members, sessionData }) => {
+    const creatorId = socketUserMap.get(socket.id);
+    if (!creatorId) return;
+    const creator = await User.findById(creatorId).select('name avatarUrl').lean();
+    if (!creator) return;
+    const notificationPayload = { ...sessionData, createdBy: creator };
+    console.log(`[Safe Circle] Notifying ${members.length} members for session ${sessionData.sessionId}`);
+    for (const memberId of members) {
+      const memberSocketId = userSocketMap.get(memberId.toString());
+      if (memberSocketId) {
+        console.log(`[Safe Circle] ...sending to online member ${memberId}`);
+        io.to(memberSocketId).emit('added-to-safecircle', notificationPayload);
+      } else {
+        console.log(`[Safe Circle] ...member ${memberId} is offline.`);
+        // TODO: Send push notification
+      }
+    }
+  });
+
   socket.on('end-safe-circle', async (callback) => {
     const userId = socketUserMap.get(socket.id);
     if (!userId || !activeSafeCircles.has(userId)) {
       return callback({ success: false, error: 'No active session found.' });
     }
-    
     const session = activeSafeCircles.get(userId);
     console.log(`[Safe Circle] User ${userId} manually ended session ${session.sessionId}`);
-    
     await notifyCircleMembers(userId, 'safe-arrival', { message: 'Arrived safely.' });
-    
     callback({ success: true });
   });
-  // --- END NEW HANDLER ---
 
-  // --- Handle User Disconnection (MODIFIED) ---
   socket.on('disconnect', () => {
     console.log(`🔌 User disconnected: ${socket.id}`);
     const userId = socketUserMap.get(socket.id);
 
-    // --- ADDED FOR SAFE CIRCLE ---
     if (userId && activeSafeCircles.has(userId)) {
       const session = activeSafeCircles.get(userId);
       const lastKnownLocation = session.lastKnownLocation || (userLocationMap.has(userId) ? userLocationMap.get(userId).location : null);
-      
       console.warn(`[Safe Circle] ALERT: Monitored user ${userId} disconnected! Notifying members.`);
-      
       notifyCircleMembers(userId, 'user-disconnect', {
         lastKnownLocation: lastKnownLocation
       });
     }
-    // --- END ADDED BLOCK ---
 
     if (userId) {
       userSocketMap.delete(userId);
       socketUserMap.delete(socket.id);
-      
+      userPreferencesMap.delete(userId);
       const lastSeen = new Date();
 
       if (userLocationMap.has(userId)) {
@@ -711,15 +812,19 @@ io.on('connection', (socket) => {
   });
 });
 
-// --- Function to send push notifications ---
-const sendPushNotifications = async (userIds, title, subtitle, body) => {
+// --- Push Notification Function ---
+const sendPushNotifications = async (userIds, title, subtitle, body, messageType = 'text') => {
     const users = await User.find({ _id: { $in: userIds } }).select('pushToken');
     const messages = [];
 
     let messageBody = body;
-    if (body.includes('res.cloudinary.com/image')) messageBody = '📷 Photo';
-    else if (body.includes('res.cloudinary.com/video')) messageBody = '📹 Video';
-    else if (body.includes('res.cloudinary.com/audio')) messageBody = '🎤 Audio';
+    if (messageType === 'image') messageBody = '📷 Photo';
+    else if (messageType === 'video') messageBody = '📹 Video';
+    else if (messageType === 'audio') messageBody = '🎤 Audio';
+    else if (messageType === 'file') messageBody = '📎 File';
+    // --- THIS IS THE CHANGE ---
+    else if (messageType === 'e2e') messageBody = '🔒 Encrypted Message';
+    // --- END CHANGE ---
     
     for (const user of users) {
         if (user.pushToken && Expo.isExpoPushToken(user.pushToken)) {
@@ -734,7 +839,6 @@ const sendPushNotifications = async (userIds, title, subtitle, body) => {
     }
 
     if (messages.length === 0) {
-      // console.log("[Push Notify] No valid push tokens found for recipients.");
       return;
     }
 
@@ -750,25 +854,19 @@ const sendPushNotifications = async (userIds, title, subtitle, body) => {
 };
 
 // --- Database Connection & Server Start ---
-const PORT = process.env.PORT || 3000;
-
 mongoose.connect(process.env.MONGO_URI)
   .then(() => {
     console.log("🚀 Connected to MongoDB");
-    server.listen(PORT, '0.0.0.0', () => { // Listen on all network interfaces
+    server.listen(PORT, '0.0.0.0', () => {
       console.log(`📡 Server running on http://0.0.0.0:${PORT}`);
       
-      // --- ADDED: Start Safe Circle Inactivity Checker ---
+      // Start Safe Circle Inactivity Checker
       console.log(`[Safe Circle] Starting inactivity checker (runs every ${CHECK_INTERVAL_MS / 1000}s)`);
-      
       setInterval(() => {
         const now = Date.now();
         for (const [userId, session] of activeSafeCircles.entries()) {
-          
           if (now - session.lastMoved > INACTIVITY_THRESHOLD_MS) {
-            
             console.warn(`[Safe Circle] ALERT: User ${userId} has been inactive for 10 minutes!`);
-            
             notifyCircleMembers(userId, 'inactive', {
               lastKnownLocation: session.lastKnownLocation,
               message: `${session.createdBy.name} hasn't moved in over 10 minutes.`
@@ -776,8 +874,6 @@ mongoose.connect(process.env.MONGO_URI)
           }
         }
       }, CHECK_INTERVAL_MS);
-      // --- END ADDED BLOCK ---
-
     });
   })
   .catch((err) => {

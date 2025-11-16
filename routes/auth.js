@@ -47,5 +47,42 @@ router.post('/login', async (req, res) => {
     res.status(500).json(err);
   }
 });
+// --- NEW: CHANGE PASSWORD ENDPOINT ---
+router.post('/change-password', async (req, res) => {
+  const { userId, currentPassword, newPassword } = req.body;
+
+  if (!userId || !currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Missing required fields.' });
+  }
+
+  try {
+    // 1. Find the user
+    const user = await User.findById(userId);
+    if (!user) {
+      return res.status(404).json({ error: 'User not found.' });
+    }
+
+    // 2. Check if the current password is correct
+    const validPassword = await bcrypt.compare(currentPassword, user.password);
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Incorrect current password.' });
+    }
+
+    // 3. Hash the new password
+    const salt = await bcrypt.genSalt(10);
+    const hashedNewPassword = await bcrypt.hash(newPassword, salt);
+
+    // 4. Save the new password
+    user.password = hashedNewPassword;
+    await user.save();
+
+    res.status(200).json({ message: 'Password changed successfully.' });
+
+  } catch (err) {
+    console.error("Error in /change-password:", err);
+    res.status(500).json({ error: 'Server error while changing password.' });
+  }
+});
+// --- END NEW ---
 
 module.exports = router;

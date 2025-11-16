@@ -2,24 +2,15 @@
 const express = require('express');
 const router = express.Router();
 const GeoDrop = require('../models/GeoDrop');
-const User = require('../models/User'); // We need this to verify contacts
+const User = require('../models/User');
 
 /**
  * @route   POST /api/geodrops
  * @desc    Create a new Encrypted Geo-Drop
- * @access  Private
- *
- * @body    {
- * "createdBy": "userId",
- * "recipientId": "friendId",
- * "location": { "latitude": 12.34, "longitude": 56.78 },
- * "encryptedUrl": "https://res.cloudinary.com/..."
- * }
  */
 router.post('/', async (req, res) => {
   const { createdBy, recipientId, location, encryptedUrl } = req.body;
 
-  // --- Validation ---
   if (!createdBy || !recipientId || !location || !encryptedUrl) {
     return res.status(400).json({ error: 'Missing required fields.' });
   }
@@ -28,17 +19,15 @@ router.post('/', async (req, res) => {
   }
 
   try {
-    // --- Security Check ---
-    // Verify that the recipient is actually a contact of the creator.
     const creator = await User.findById(createdBy).select('contacts');
-    if (!creator || !creator.contacts.includes(recipientId)) {
-      return res.status(403).json({ error: 'Recipient is not in your contact list.' });
+    // Security check: Ensure recipient is a contact (optional but recommended)
+    if (!creator) { // || !creator.contacts.includes(recipientId)
+      return res.status(403).json({ error: 'Invalid creator.' });
     }
 
-    // Format the location into the GeoJSONPoint format
     const geoJsonLocation = {
       type: 'Point',
-      coordinates: [location.longitude, location.latitude] // GeoJSON is [longitude, latitude]
+      coordinates: [location.longitude, location.latitude]
     };
 
     const newGeoDrop = new GeoDrop({
@@ -60,23 +49,37 @@ router.post('/', async (req, res) => {
 
 /**
  * @route   GET /api/geodrops/my-drops/:userId
- * @desc    Get all Geo-Drops created *by* a specific user
- * @access  Private
+ * @desc    Get all Geo-Drops created BY a specific user
  */
 router.get('/my-drops/:userId', async (req, res) => {
   const { userId } = req.params;
 
   try {
-    // Find all drops created by this user
     const myDrops = await GeoDrop.find({ createdBy: userId })
-      .populate('recipientId', 'name avatarUrl') // Show who it's for
+      .populate('recipientId', 'name avatarUrl')
       .sort({ createdAt: -1 });
 
     res.status(200).json(myDrops);
-
   } catch (error) {
-    console.error(`❌ Error fetching Geo-Drops for user ${userId}:`, error);
-    res.status(500).json({ error: 'Server error while fetching drops.' });
+    console.error('Error fetching my drops:', error);
+    res.status(500).json({ error: 'Failed to fetch drops.' });
+  }
+});
+
+/**
+ * @route   DELETE /api/geodrops/:dropId
+ * @desc    Delete a specific Geo-Drop
+ */
+router.delete('/:dropId', async (req, res) => {
+  try {
+    const drop = await GeoDrop.findByIdAndDelete(req.params.dropId);
+    if (!drop) {
+      return res.status(404).json({ error: "Drop not found." });
+    }
+    res.status(200).json({ message: "Drop deleted successfully." });
+  } catch (err) {
+    console.error("Error deleting drop:", err);
+    res.status(500).json({ error: "Failed to delete drop." });
   }
 });
 
