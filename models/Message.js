@@ -23,19 +23,21 @@ const messageSchema = new mongoose.Schema({
     ref: 'User',
     required: true,
   },
-  text: { // For 'text', this is the message. For media/files, this is the URL.
+  text: { // For 'text'/'e2e', this is the message. For media/files, this is the URL.
     type: String,
     required: true,
   },
   
-  // --- THIS IS THE FIX ---
+  // --- UPDATED: Added 'file' and 'e2e' types ---
   messageType: {
     type: String,
     default: 'text',
-    enum: ['text', 'image', 'video', 'audio', 'file', 'system', 'e2e'], // <-- 'e2e' IS ADDED
+    // 'e2e' is for encrypted text, 'file' is for documents
+    enum: ['text', 'image', 'video', 'audio', 'file', 'system', 'e2e'], 
   },
-  // --- END FIX ---
+  // --- END UPDATED ---
 
+  // --- NEW FIELDS for file handling ---
   fileName: {
     type: String,
     default: null,
@@ -44,6 +46,8 @@ const messageSchema = new mongoose.Schema({
     type: Number, // Stored in bytes
     default: null,
   },
+  // --- END NEW FIELDS ---
+
   isRead: {
     type: Boolean,
     default: false,

@@ -301,6 +301,21 @@ io.on('connection', (socket) => {
         savedMessage: populatedObject
       });
 
+      // --- 1. CREATE A CLEAN MESSAGE PREVIEW ---
+      let lastMessagePreview = message;
+      if (messageType === 'e2e') {
+         lastMessagePreview = '🔒 Encrypted Message';
+      } else if (messageType === 'image') {
+         lastMessagePreview = '📷 Photo';
+      } else if (messageType === 'video') {
+         lastMessagePreview = '📹 Video';
+      } else if (messageType === 'audio') {
+         lastMessagePreview = '🎤 Audio';
+      } else if (messageType === 'file') {
+         lastMessagePreview = `📎 ${fileName || 'File'}`;
+      }
+      // --- END FIX ---
+
       if (isGroupChat) {
         const group = await Group.findById(conversationId).select('members name');
         if (group) {
@@ -320,8 +335,7 @@ io.on('connection', (socket) => {
         
         socket.to(conversationId).emit('receive-message', populatedObject);
         await Group.findByIdAndUpdate(conversationId, {
-            // --- FIX: Store correct last message preview ---
-            lastMessage: messageType === 'e2e' ? '🔒 Encrypted Message' : message, 
+            lastMessage: lastMessagePreview, // <-- 2. USE THE PREVIEW
             lastMessageTime: savedMessage.createdAt
         });
 
@@ -533,33 +547,32 @@ io.on('connection', (socket) => {
     }
   });
   
-  // --- THIS IS THE MODIFIED BLOCK ---
+  // --- 3. UPDATE MARK-AS-READ ---
   socket.on('mark-as-read', async ({ conversationId, recipientId }) => {
     try {
+      // Use 'await' so we know the DB is updated before notifying the client
       await Message.updateMany(
         { conversationId: conversationId, senderId: recipientId, isRead: false },
         { $set: { isRead: true } }
       );
       
-      // Let the other user know their messages were read
       const senderSocketId = userSocketMap.get(recipientId);
       if (senderSocketId) {
         io.to(senderSocketId).emit('messages-read', { convoId: conversationId });
       }
       
-      // --- ADDED: Notify the *reading* user (you) ---
-      // This tells ContactsScreen to update its UI immediately
+      // Notify the reader (client) that they have read the messages
+      // This triggers the ContactsScreen update
       socket.emit('unread-count-updated', {
         conversationId: conversationId,
         unreadCount: 0 
       });
-      // --- END ADDED ---
 
     } catch (error) {
       console.error(`❌ Error on 'mark-as-read':`, error);
     }
   });
-  // --- END MODIFIED BLOCK ---
+  // --- END UPDATE ---
 
   socket.on('typing', ({ to, isGroupChat, fromName }) => {
     const fromUserId = socketUserMap.get(socket.id);
@@ -822,9 +835,9 @@ const sendPushNotifications = async (userIds, title, subtitle, body, messageType
     else if (messageType === 'video') messageBody = '📹 Video';
     else if (messageType === 'audio') messageBody = '🎤 Audio';
     else if (messageType === 'file') messageBody = '📎 File';
-    // --- THIS IS THE CHANGE ---
+    // --- THIS IS THE FIX FOR NOTIFICATIONS ---
     else if (messageType === 'e2e') messageBody = '🔒 Encrypted Message';
-    // --- END CHANGE ---
+    // --- END FIX ---
     
     for (const user of users) {
         if (user.pushToken && Expo.isExpoPushToken(user.pushToken)) {
